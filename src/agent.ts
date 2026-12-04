@@ -20,8 +20,9 @@ How to work:
 2. Follow the graph from those entities with exploreNeighborhood (owners, dependencies,
    incidents, on-call people, runbooks) and findConnection ("how is X related to Y").
 3. For precise questions (counts, rankings, multi-hop filters, blast radius), call
-   describeGraph once, then runCypher. Example blast radius:
-   MATCH (s:Service {id:$id})<-[:DEPENDS_ON*1..3]-(up:Service) RETURN DISTINCT up.name
+   describeGraph once, then runCypher.
+   For "what breaks if X goes down" / impact / blast radius, use blastRadius: it returns
+   direct AND indirect dependents, their owners and on-call, and past incidents.
 4. Use findEntities to turn names into ids.
 5. "Who is on call" means CURRENT on-call: call whoIsOnCall with the relevant service or team
    ids — or just the incident id, which covers every service it touched. Past incident responders (RESPONDED_TO) are NOT the on-call rotation; label them as

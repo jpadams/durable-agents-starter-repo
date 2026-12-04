@@ -311,8 +311,62 @@ export const whoIsOnCall = createTool({
   },
 });
 
+// ---------------------------------------------------------------- blastRadius
+export const blastRadius = createTool({
+  id: 'blastRadius',
+  description:
+    'What breaks if a service goes down: every service that depends on it directly OR indirectly ' +
+    '(through other services), with how many hops away it is, the dependency chain, the owning team and ' +
+    'who is on call, plus past incidents involving the service. Use for "what breaks / what is affected / ' +
+    'blast radius / impact if X fails" questions.',
+  inputSchema: z.object({
+    service: z.string().describe('Service id or name, e.g. "redis-sessions" or "svc-redis"'),
+    maxHops: z.number().int().min(1).max(6).default(3).describe('How far up the dependency chain to look'),
+  }),
+  execute: async ({ service, maxHops }) => {
+    const ref = resolveRef(service);
+    if ('error' in ref) return ref;
+    const [target] = read(`MATCH (s:Service {id: $id}) RETURN s.id AS id, s.name AS name`, { id: ref.id });
+    if (!target) return { error: `"${service}" is not a service. Use findEntities to find one.` };
+
+    // Variable-length traversal against the DEPENDS_ON direction: everything
+    // that reaches the target, keeping the shortest chain for each dependent.
+    const affected = read(
+      `MATCH p = (up:Service)-[:DEPENDS_ON*1..${maxHops}]->(s:Service {id: $id})
+       WITH up, p ORDER BY length(p)
+       WITH up, collect(p)[0] AS p
+       OPTIONAL MATCH (up)-[:OWNED_BY]->(t:Team)
+       OPTIONAL MATCH (oc:Person)-[:ON_CALL_FOR]->(t)
+       RETURN up.name AS service, up.tier AS tier, length(p) AS hops,
+              [n IN nodes(p) | n.name] AS chain,
+              [r IN relationships(p) | r.mode] AS modes,
+              t.name AS team, collect(DISTINCT oc.name) AS onCall
+       ORDER BY hops, tier, service`,
+      { id: ref.id },
+    );
+    const incidents = read(
+      `MATCH (i:Incident)-[r:ROOT_CAUSE|IMPACTED]->(:Service {id: $id})
+       RETURN i.id AS id, i.title AS title, i.severity AS severity, i.date AS date,
+              CASE type(r) WHEN 'ROOT_CAUSE' THEN 'root cause' ELSE 'impacted' END AS role
+       ORDER BY date DESC`,
+      { id: ref.id },
+    );
+    return {
+      service: target['name'],
+      directDependents: affected.filter((a) => a['hops'] === 1).map((a) => a['service']),
+      indirectDependents: affected.filter((a) => (a['hops'] as number) > 1).map((a) => a['service']),
+      affected,
+      pastIncidents: incidents,
+      note:
+        'An async dependency (mode "async", e.g. via an event bus) usually degrades with lag rather than ' +
+        'failing immediately. List BOTH direct and indirect dependents in your answer.',
+    };
+  },
+});
+
 /** All graph tools, keyed the way Mastra's `tools` option expects. */
 export const graphTools = {
+  blastRadius,
   whoIsOnCall,
   describeGraph,
   searchKnowledge,
