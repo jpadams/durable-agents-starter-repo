@@ -84,12 +84,13 @@ Every domain node also has the `:Entity` label plus `id` and `name`. Indexes: fu
 
 ### L1: GraphRAG tools (no LLM)
 
-`src/tools/graph-tools.ts` has seven Mastra tools. Each one is a parameterised Cypher query plus a zod schema:
+`src/tools/graph-tools.ts` has eight Mastra tools. Each one is a parameterised Cypher query plus a zod schema:
 
 | Tool | What it does |
 | --- | --- |
 | `searchKnowledge` | Hybrid **full-text + vector** search over chunks (reciprocal-rank fusion). Each hit lists the entities it mentions, which is your way into the graph. |
 | `exploreNeighborhood` | Everything one hop from an entity: owners, deps, dependents, incidents, responders, runbooks, on-call. |
+| `blastRadius` | What breaks if a service fails: direct **and** indirect dependents (variable-length traversal), each chain, owners, on-call, past incidents. |
 | `whoIsOnCall` | Current on-call (`ON_CALL_FOR`) for the teams owning given services, or every service an incident touched. Past responders are a different thing, and the model needed a tool to keep them apart. |
 | `findConnection` | Shortest path between two entities through the domain graph. |
 | `findEntities` | Fuzzy name → id lookup. |
@@ -286,9 +287,9 @@ What we learned:
 
 ## Known limitations
 
-- **Blast radius misses indirect dependents.** Ask "If redis-sessions goes down, what breaks?" and both `gpt-5-mini@low` and `gpt-4.1-mini` usually list only the services that depend on it **directly** (auth-svc, promo-engine). They miss storefront-web and checkout-api, which depend on it **through** those. The correct answer needs a variable-length traversal (`<-[:DEPENDS_ON*1..3]-`), and at low effort the model doesn't write that Cypher itself. This is a perfect candidate for a **dedicated tool**: try building `blastRadius` with your coding agent, then check it with `npm run bench` (the `blast` question). A working version is on the [`blast-tool`](../../tree/blast-tool) branch (it takes `gpt-5-mini@low` to 5/5).
+- **Blast radius: solved on this branch** (`blast-tool`) with a dedicated `blastRadius` tool. On `main`, both fast setups usually list only the services that depend on redis-sessions **directly** and miss the ones that depend on it **through** them, because the answer needs a variable-length traversal the model doesn't write at low effort. `blastRadius` does it in one query (`<-[:DEPENDS_ON*1..3]-`) and returns direct and indirect dependents, each dependency chain, owners, on-call and past incidents. With it, `gpt-5-mini@low` scores **5/5** (median 10.3 s), and the blast question drops from 4 steps (~15 s, 60%) to 2 steps (~7 s, 100%).
 
-  **Technique: let a strong model write the query once, then let a cheap model use it.** For a common or high-value question, temporarily switch to a smarter model with more reasoning (`MODEL=openai/gpt-5 REASONING_EFFORT=high`, or just ask your coding agent) and have it write and test a really good Cypher query against the graph (`npm run graph:query -- "…"`). Wrap that query in a tool with a clear description, then switch back to the fast, cheap model. It no longer has to work out the traversal; it only has to pick the tool. Run `npm run bench` before and after to see the gain.
+  **Technique: let a strong model write the query once, then let a cheap model use it.** For a common or high-value question, temporarily switch to a smarter model with more reasoning (`MODEL=openai/gpt-5 REASONING_EFFORT=high`, or just ask your coding agent) and have it write and test a really good Cypher query against the graph (`npm run graph:query -- "…"`). Wrap that query in a tool with a clear description, then switch back to the fast, cheap model. It no longer has to work out the traversal; it only has to pick the tool. `blastRadius` was built exactly this way.
 - **Conversation history is in memory** (per A2A `contextId`, text only), so a restart forgets it.
 - **One request per process at a time against the graph.** Relate's connection is synchronous, which is fine for a demo agent; use a pool or `queryAsync` for heavier traffic.
 
