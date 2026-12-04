@@ -15,6 +15,8 @@
     "graph:build": "tsx scripts/build-graph.ts",
     "graph:query": "tsx scripts/query.ts",
     "tools:demo": "tsx scripts/tools-demo.ts",
+    "bench": "tsx scripts/bench.ts",
+    "bench:nasiko": "tsx scripts/bench-nasiko.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
