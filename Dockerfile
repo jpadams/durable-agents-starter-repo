@@ -1,36 +1,42 @@
-# Debian 13 (trixie) on purpose: Relate's native library needs glibc >= 2.39
-# (node:22-slim is Debian 12 with glibc 2.36; Alpine/musl is not supported).
-FROM node:22-trixie-slim
+# Python 3.12 (CrewAI and Diagrid's SDK need < 3.14) on Debian 13 (trixie).
+FROM python:3.12-slim-trixie
+COPY --from=ghcr.io/astral-sh/uv:0.9 /uv /usr/local/bin/uv
 WORKDIR /app
-ENV NODE_ENV=production
 
-COPY package.json package-lock.json ./
-# Installs the @relate/relate-linux-<arch> native package for the image's arch.
-RUN npm ci --omit=dev --no-audit --no-fund
+# Dependencies first (cached layer), from the lockfile, into /app/.venv.
+# UV_NO_CACHE: keep uv's download cache out of the image (it doubled the size
+# and ran Nasiko's build runner out of disk).
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never UV_NO_CACHE=1
+COPY pyproject.toml uv.lock README.md ./
+RUN uv sync --frozen --no-dev --no-install-project
 
-COPY --chown=node:node . .
-# Compile TypeScript at build time so the container runs plain `node`.
-# Platforms like Nasiko run containers as an arbitrary user (e.g. 65534) on a
-# read-only filesystem; tsx needs a writable /tmp cache and would crash there.
-RUN npm run build && chmod -R a+rX /app
-# a+rX: Nasiko (and Kubernetes generally) may run the container as a different
-# user than `node`. Everything must be world-readable; data/orbital.rl is 0600
-# locally, and Relate reports an unreadable file only as "internal error".
-USER node
+COPY . .
+# CrewAI creates directories under HOME when imported, and Nasiko (Free) gives the
+# container NO writable path at runtime. So import the agent once here, at build
+# time, with the runtime HOME: CrewAI creates exactly the dirs it wants, and at
+# runtime mkdir(exist_ok=True) finds them. sre_agent/__init__.py also points
+# tempfile at /app/.home/tmp. (The generated crewai/credentials/secret.key is
+# CrewAI's local key for CrewAI+ logins; this agent never uses it.)
+ENV HOME=/app/.home CREWAI_STORAGE_DIR=graph-sre-agent
+RUN uv sync --frozen --no-dev \
+ && mkdir -p /app/.home/tmp \
+ && OPENAI_API_KEY=build .venv/bin/python -c "import sre_agent.server; from sre_agent.agent import create_agent; create_agent()" \
+ # a+rX: Nasiko (and Kubernetes generally) runs the container as an arbitrary
+ # user (e.g. 65534). Everything must be world-readable; Relate reports an
+ # unreadable graph only as "internal error".
+ && chmod -R a+rX /app
 
-ENV PORT=8000 RUNNER=direct
+# Nasiko runs containers on a READ-ONLY root filesystem with nothing writable
+# (on the Free plan; "Persistent storage"/--writable needs a paid plan). So:
+#  - the HOME dirs above are created at build time
+#  - no .pyc files at runtime (compiled at build time)
+#  - CrewAI telemetry/tracing off; LiteLLM uses its bundled model cost map
+ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+    CREWAI_DISABLE_TELEMETRY=true OTEL_SDK_DISABLED=true \
+    LITELLM_LOCAL_MODEL_COST_MAP=True \
+    PORT=8000
 
-# OpenTelemetry auto-instrumentation (required on Nasiko):
-#  - picks up the W3C `traceparent` from each inbound A2A request (http server)
-#  - forwards it on outbound LLM calls made with fetch (undici), which is how
-#    Nasiko's LLM router attributes tokens/cost to the user + session. Calls
-#    WITHOUT it are rejected with 403.
-#  - exports spans to the collector Nasiko injects via OTEL_* env vars.
-ENV NODE_OPTIONS="--require @opentelemetry/auto-instrumentations-node/register" \
-    OTEL_NODE_ENABLED_INSTRUMENTATIONS="http,undici" \
-    OTEL_NODE_RESOURCE_DETECTORS="env,host,os,process"
-
+USER 65534
 EXPOSE 8000
-# Plain node (not npx/tsx): the OTel instrumentation loads in the agent process itself,
-# and nothing needs to write to disk at runtime.
-CMD ["node", "dist/server.mjs"]
+CMD ["serve"]

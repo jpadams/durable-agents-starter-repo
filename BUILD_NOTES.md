@@ -1,0 +1,235 @@
+# Build notes: Mastra (TypeScript) → CrewAI (Python)
+
+What we hit while porting the starter to CrewAI, and what we did about each one.
+Branch `crewai`. All dates are 2026-12-07.
+
+## Why it became a Python port
+
+CrewAI is Python-only. Every other piece has a Python package at the same level:
+
+| Piece | Package | Notes |
+| --- | --- | --- |
+| Agent | `crewai` 1.15.50 | One `Agent` with `@tool` functions. |
+| Durable execution | `diagrid[crewai]` 0.5.5 | `DaprWorkflowAgentRunner`: each LLM call and each tool call is a Dapr workflow activity. It takes one `Agent` + `Task`, not a `Crew`, so multi-agent crews would not get per-step durability. |
+| Graph | `relate-db` 1.5.0 | Same version as the npm `@relate/relate` we used. Opens the existing `data/orbital.rl` unchanged. |
+| A2A | `a2a-sdk[http-server]` 1.4.0 | Serves v1.0 and v0.3 method names on one endpoint (`enable_v0_3_compat=True`). |
+
+Python 3.12 is pinned: `crewai` and `diagrid` both require < 3.14.
+
+## Problems and fixes
+
+### 1. The `traceparent` header is lost in durable mode (Nasiko 403s)
+
+**Hit:** Nasiko's LLM router rejects any LLM call without the inbound A2A request's
+W3C `traceparent`. In durable mode the LLM call runs in a Dapr activity on a worker
+thread, so the request context is gone. This is the same problem the TypeScript
+version had.
+
+**Did:** `sre_agent/trace.py` puts the trace id and span id into the **workflow
+instance id** when a turn starts (`sre-<context>-t<trace>s<span>f<flags>-<rand>`).
+We register our own wrapper under Diagrid's activity name `call_llm_activity`. The
+wrapper reads the traceparent back out of `ctx.workflow_id`. `sre_agent/llm.py`
+wraps `litellm.completion` once and adds it as `extra_headers`. Nothing is held only
+in memory, so an activity that resumes after a restart still sends the header.
+
+**Verified:** using the mock LLM and the `default` Diagrid project, both
+`/chat/completions` calls carried the exact inbound trace id.
+
+### 2. Diagrid's LLM activity passes nothing but the model name
+
+**Hit:** `call_llm_activity` calls `litellm.completion(model, messages, tools)` and
+nothing else. It sends no base URL, no key and no reasoning effort, so Nasiko's
+injected `OPENAI_BASE_URL` would have been ignored.
+
+**Did:** the same `litellm.completion` wrapper adds `api_base`/`api_key` (from
+`OPENAI_BASE_URL`/`OPENAI_API_KEY` or `OLLAMA_ENDPOINT`). It also adds
+`reasoning_effort` (only for gpt-5 and o-series models).
+
+### 3. Re-registering the activity name fails
+
+**Hit:** after calling `super()._register_workflow_components()`, registering our
+wrapper raised `A 'call_llm_activity' activity already exists`.
+
+**Did:** we override `_register_workflow_components` fully: Diagrid's workflow, our
+LLM wrapper, and Diagrid's tool activity.
+
+### 4. Relate handles are bound to one thread
+
+**Hit:** `relate.Database` raises `WrongThread` when used from a thread other
+than the one that opened it. Dapr runs activities on worker threads.
+
+**Did:** `sre_agent/db.py` opens one read-only handle per thread (`threading.local`).
+
+### 5. How the runner calls tools
+
+**Hit:** the runner calls `tool._run(**model_args)` directly. Pydantic defaults are
+not applied, and a non-string result becomes `str(dict)`.
+`from __future__ import annotations` also broke CrewAI's generated argument schema
+(`Run_Cypher is not fully defined`).
+
+**Did:** every optional tool argument has a Python default, every tool returns a JSON
+string, and `tools.py` doesn't use the future import.
+
+### 6. Conversation history
+
+**Hit:** `runner.run_async` builds messages from the task alone, so there are no
+follow-ups.
+
+**Did:** `DurableAgent.ask` schedules `agent_workflow` itself, with the history for
+the A2A `contextId` plus the new message (last 6 turns, kept in memory).
+
+### 7. Dependency clash: OpenTelemetry
+
+**Hit:** `ImportError: cannot import name 'LoggingHandler' from 'opentelemetry.sdk._logs'`.
+`dapr-agents` (pulled in by `diagrid`) uses an API that `opentelemetry-sdk` 1.46 removed.
+
+**Did:** we pinned `opentelemetry-sdk<1.46` and `dapr-agents>=1.2.0` in `pyproject.toml`.
+
+### 8. CrewAI writes under HOME at import time (read-only filesystem)
+
+**Hit:** importing CrewAI creates directories under HOME (tracing-consent file, a
+credentials key in `crewai_core/token_manager.py`, and others). On a read-only
+filesystem the import crashes. `CREWAI_TRACING_ENABLED=false` alone doesn't stop it.
+
+**Did (first try):** move HOME to a writable temp dir if HOME isn't writable.
+That wasn't enough on Nasiko. v0.2.0 built fine, then went into
+**CrashLoopBackOff** with no logs (the logs API returns nothing for the crashed pod).
+
+**Reproduced locally** with macOS `sandbox-exec` denying every file write.
+CrewAI's dependency `portalocker` calls `tempfile.gettempdir()` at import time, and
+that call raises `No usable temporary directory found` when nothing is writable.
+With only a temp dir writable, a full durable turn works, traceparent included.
+So **CrewAI needs at least one writable directory**, and Nasiko's default agent
+container evidently has none.
+
+**Did (second try, v0.2.1):** redeploy with `nasiko upload --writable`. **Nasiko refused it:**
+`Writable agents are not on Free. Upgrade to Individual to run writable agents.`
+Hackathon participants will be on Free, so the agent must run with **nothing writable**.
+
+**Did (fix, v0.2.2):**
+- `mkdir(parents=True, exist_ok=True)` succeeds on a read-only filesystem when the
+  directory already exists. So the **Dockerfile imports the agent once at build time**,
+  with the runtime `HOME=/app/.home` and `CREWAI_STORAGE_DIR=graph-sre-agent`, and CrewAI
+  creates exactly the directories it wants inside the image.
+- `sre_agent/__init__.py` uses the first writable dir if there is one. Otherwise it
+  sets `HOME=/app/.home` and `tempfile.tempdir`/`TMPDIR=/app/.home/tmp`.
+  `gettempdir()` returns `tempfile.tempdir` without testing it, which gets
+  portalocker past its import.
+- **Gotcha: the writable setting sticks.** After the refused `--writable` upload, the agent
+  stayed marked writable, so a plain `nasiko upload` (v0.2.2) was refused the same way.
+  The CLI has no flag to turn it off. The upload API does, and so does the web UI's
+  **Persistent storage** switch: `POST /api/agents/upload` with the multipart field
+  `writable=false`. So don't try `--writable` on Free.
+- Side effect: the build-time import generates `crewai/credentials/secret.key` in the
+  image. It is CrewAI's local key for CrewAI+ logins, and this agent never uses it.
+- **Verified locally** under `sandbox-exec` with every write denied: the server starts,
+  and a full durable turn through Diagrid completes with the traceparent on both LLM calls.
+
+Repro command (all writes denied, with an optional writable dir):
+`sandbox-exec -p '(version 1)(allow default)(deny file-write* (subpath "/"))(allow file-write* (literal "/dev/null"))' .venv/bin/serve`
+
+### 9. Missing Diagrid connection shouldn't crash-loop
+
+**Did:** the server starts anyway (`/healthz` reports `"durable": false`). Every
+A2A task fails with the setup instructions, so they show up in Nasiko's chat panel.
+
+### 10. Nasiko build ran out of disk
+
+**Hit:** the first server-side build failed while exporting the image:
+`ResourceExhausted ... no space left on device`. The failing file was
+`/root/.cache/uv/.../lancedb/_lancedb.abi3.so`.
+
+**Did:**
+- `UV_NO_CACHE=1` in the Dockerfile. uv's download cache had been copied into the
+  image, roughly doubling its size.
+- `[tool.uv] override-dependencies = ["lancedb; sys_platform == 'never'"]` drops
+  lancedb and pyarrow (about 300 MB). CrewAI only uses them for built-in memory/RAG,
+  which this agent doesn't use. Remove the override if you add CrewAI memory.
+- Python dependencies went from about 850 MB to 540 MB. The benchmark still scored full marks.
+- We didn't trim further. litellm, grpc and the provider SDKs that `dapr-agents`
+  pulls in (anthropic, mistralai, huggingface-hub) are used by Diagrid's runner.
+
+To read build logs when the CLI doesn't show them:
+`GET https://<nasiko>/api/builds/<build_id>/logs` with the CLI token from
+`~/.nasiko/config.json` (Bearer auth).
+
+### 11. Local Docker unavailable
+
+Docker Desktop on this machine requires an org sign-in, so the image couldn't be
+built or tested locally. We used Nasiko's server-side build (`nasiko upload <zip>`)
+instead. If you have Docker, reproduce Nasiko's runtime locally:
+`docker run --rm --platform linux/amd64 --read-only --user 65534 -e OPENAI_API_KEY=dummy <image>`
+
+### 12. Old workers on the same app id (it bit us twice)
+
+Two leftover TypeScript test servers were still connected as workers for
+`graph-sre-agent`. Any process that registers a worker under the same Diagrid app
+id competes for its workflows. Stop old local runs and old Nasiko deployments
+(`nasiko stop` + `nasiko start` after a redeploy) before testing.
+
+**Seen for real:** while testing locally with `nasiko chat http://localhost:...`, the
+*deployed* agent's logs showed it running workflows for the local session. Both connected
+as `graph-sre-agent` to the same Diagrid project, and whichever worker is free takes the
+next step. During a workshop, either use a separate Diagrid agent (app id) for local runs,
+or stop the deployed agent while testing locally.
+
+### 13. Nasiko's chat client mixes A2A versions
+
+**Hit:** v0.2.2 ran on Nasiko, but every chat failed with
+`params.message.role Input should be 'agent' or 'user' [input_value='ROLE_USER']`.
+`nasiko chat` (and so, presumably, the web UI's Try it) sends the **v0.3 method name**
+`message/stream` with a **v1.0 body**: `A2A-Version: 1.0`, `role: "ROLE_USER"`, and parts
+like `{"text": ...}` without `kind`. The Python `a2a-sdk` routes by method name to its
+strict v0.3 adapter, which rejects the v1.0 role. The TypeScript SDK had accepted it.
+
+**Did:** `NasikoCompat` in `sre_agent/server.py` is a small ASGI middleware. When the body
+is v1.0-shaped (role starts with `ROLE_`), it renames `message/send` → `SendMessage` and
+`message/stream` → `SendStreamingMessage` before the SDK sees the request. Plain v0.3
+requests are untouched.
+
+**Oddity:** v0.2.3 had this fix, was the only running deployment and the active
+version, yet Nasiko chats still hit the strict adapter. v0.2.4 only added a diagnostic
+log line, and it worked on the first try. The diagnostic never fired, so the request was
+rewritten. Most likely the v0.2.3 chats were still served by the previous pod right after
+`stop`/`start`. We didn't prove it. **If a fix seems not to take, redeploy, wait a minute,
+and check the logs' `Started server process` time against your chat.**
+
+**How we found it:** point `nasiko chat http://localhost:<port> "hi"` at a tiny server
+that prints the JSON-RPC body. `nasiko chat` against a local `uv run serve` is the
+quickest end-to-end check of the A2A path, and it sends its own `traceparent`.
+
+### 14. Testing tips we learned the hard way
+
+- `nasiko logs` and the logs API return **nothing** for a pod that crashes at startup.
+  Reproduce locally instead (item 8's `sandbox-exec` command, or `docker run --read-only`).
+- `nasiko upload` without `--version` uses `AgentCard.json`'s version. Bump it per deploy,
+  so the Versions/Builds tabs tell attempts apart.
+- A fresh deploy can be *Pending* for a minute or two while the ~540 MB image is pulled.
+  Chats get `503 agent workload is not running` until then.
+
+## Good news
+
+- **The agent registers with Diagrid now.** The Python SDK writes
+  `agents:default:graph-sre-agent` (framework CrewAI) to the project's
+  `agent-registry` store. The TypeScript SDK never did this, which is why the agent
+  page said "Waiting to register".
+- **Benchmark:** `uv run bench` with gpt-5-mini at low reasoning effort scores **5/5**
+  in about 65 s. The run includes the `blast_radius` tool ported from the `blast-tool`
+  branch; without it the score was 4.6/5.
+- The Python graph build gives the same graph as the TypeScript one: the same
+  label and relationship counts, and 166 `MENTIONS`.
+
+## Still to verify on Nasiko
+
+- [x] The trimmed build succeeds (v0.2.0, build `19358015`).
+- [x] v0.2.2 starts on Nasiko Free with no writable dir (item 8): running, 0 restarts. v0.2.0 crash-looped, and `--writable` was refused on Free.
+- [x] v0.2.4 on Nasiko Free: "If redis-sessions goes down…" answered correctly through
+      `nasiko chat -a graph-sre-agent` (Nasiko proxy + LLM router). Logs show `traceparent=yes`
+      and no 403. The workflow is `COMPLETED` in Diagrid (13 s, 2 LLM iterations).
+- [x] The workflow exists in Diagrid (checked via the workflow API).
+- [x] Diagrid Console (user's screenshots): the agent is **registered** (role, goal, tools, model,
+      max iterations), its **Agent workflows** are listed, and a run's **Graph** shows
+      `call_llm_activity` and `execute_tool_activity` steps through to `end`.
+- [x] Nasiko **Try it** (user's screenshot): "who is on call for all of the various teams?"
+      was answered correctly for all 5 teams in 15.6 s.
+- [ ] Crash recovery: restart mid-turn and watch the resumed activities.
