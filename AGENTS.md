@@ -24,8 +24,9 @@ serves it over A2A and routes its LLM calls.
 - **One Diagrid agent (app id) per running copy.** A local run and the deployed agent with the same
   `DAPR_APP_ID` steal each other's work. Use `graph-sre-agent` for Nasiko and
   `graph-sre-agent-dev` for local runs.
-- After Nasiko commands that take an agent, **use the agent's id** (from `nasiko agents ls`), not
-  its name. By name can fail with "you don't have permission" once an agent has been recreated.
+- **Nasiko CLI quirk: name vs id.** `nasiko secrets` only accepts the agent's **name**.
+  `nasiko stop`/`start` can refuse the name with "you don't have permission", so give them the
+  **id** (`nasiko ps` lists both). `logs` and `chat -a` take either.
 
 ## Install the CLIs (once)
 
@@ -67,7 +68,7 @@ Do these in order, and confirm each step with the user.
 3. **Package the code.** *Alternative without a zip:* if the user's code is pushed to their GitHub
    fork, they can deploy it themselves in the console (Deploy → From GitHub → Connect GitHub → pick
    the fork and branch, name it `graph-sre-agent`); then continue at step 5 with the id from
-   `nasiko agents ls`. Otherwise, from here: commit the user's changes first (`git archive` only includes commits), and
+   `nasiko ps`. Otherwise, from here: commit the user's changes first (`git archive` only includes commits), and
    bump `"version"` in `AgentCard.json` for every deploy. Then:
    ```bash
    git archive --format=zip -o graph-sre-agent.zip HEAD
@@ -76,13 +77,13 @@ Do these in order, and confirm each step with the user.
    plan allows 2 agents (HTTP 402 means one has to be removed first, so ask the user).
    ```bash
    nasiko upload -n graph-sre-agent graph-sre-agent.zip
-   nasiko agents ls          # note the agent's ID; use it from here on
+   nasiko ps                 # the agent's ID and NAME (stop/start want the ID)
    ```
    The first build takes several minutes. It deploys the agent once the build succeeds.
 5. **Secrets.** Copy the Diagrid values straight into the agent (names printed, values not). Add
    `--crash-demo` for the `#crash` demo:
    ```bash
-   uv run nasiko-secrets <AGENT_ID> graph-sre-agent
+   uv run nasiko-secrets graph-sre-agent graph-sre-agent   # Nasiko agent (name or id), then Diagrid agent
    ```
 6. **LLM.** Deployed agents call models through Nasiko's router, using an LLM config attached to
    the agent. `nasiko llm-config list` shows the user's configs; a config marked `(default)` is used
@@ -92,19 +93,19 @@ Do these in order, and confirm each step with the user.
    ```bash
    nasiko llm-config create --name my-openai --provider openai --model gpt-6.1-terra \
      --api-key-secret OPENAI_API_KEY --secret-value "$OPENAI_API_KEY"
-   nasiko llm-config attach <AGENT_ID> my-openai
+   nasiko llm-config attach graph-sre-agent my-openai
    ```
    `gpt-5-mini` was shut down on 2026-12-11. If a config still says it:
    `nasiko llm-config update <config> --model gpt-6.1-terra`.
 7. **Restart so the secrets apply,** then wait for startup:
    ```bash
    nasiko stop <AGENT_ID> && nasiko start <AGENT_ID>
-   nasiko logs <AGENT_ID> -n 200    # want: "durable runtime started" and "listening on"
+   nasiko logs graph-sre-agent -n 200    # want: "durable runtime started" and "listening on"
    ```
    For a minute or two the agent may be *Pending*, and chats get `503 agent workload is not
    running`. Wait and retry.
 8. **Test it.**
-   `nasiko chat -a <AGENT_ID> --new "If redis-sessions goes down, what breaks, and has that happened before?"`
+   `nasiko chat -a graph-sre-agent --new "If redis-sessions goes down, what breaks, and has that happened before?"`
    Then point the user to the web console: Fleet → Agents → graph-sre-agent → **Try it**, and the
    Diagrid Console (Monitor → Workflows) to watch the run.
 
@@ -113,7 +114,7 @@ config stay with the agent.
 
 **Crash demo** (needs `--crash-demo` in step 5): ask a question containing `#crash` in Try it. The
 process dies mid tool call, Nasiko restarts it, Diagrid resumes the workflow, and the answer arrives in
-the same chat turn. Look for `RECOVERY:` lines in `nasiko logs <AGENT_ID> -n 1000`.
+the same chat turn. Look for `RECOVERY:` lines in `nasiko logs graph-sre-agent -n 1000`.
 
 ## Changing the agent
 
@@ -132,5 +133,5 @@ See the troubleshooting table at the end of `README.md`. The usual suspects:
 - the agent says *Durable mode needs your Diagrid connection*: secrets missing, or no restart since
   they were set;
 - a question hangs: another process uses the same Diagrid app id;
-- `you don't have permission`: use the agent id;
+- `you don't have permission` on stop/start: use the agent id; `not found` on secrets: use the name;
 - *model … deprecated*: update the LLM config's model.
