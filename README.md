@@ -39,6 +39,10 @@ flowchart LR
 - An **OpenAI API key** (or another provider, see [Models](#models))
 - This repo, cloned or forked
 
+> **Using a coding agent?** (Claude Code, Cursor, Codex, …) Open this repo and ask it to *"deploy this
+> to Nasiko"* or *"run this locally"*. [AGENTS.md](AGENTS.md) walks it through every step. It asks you
+> to sign in to Nasiko and Diagrid, and it never needs to see your keys or tokens.
+
 ## 1. Diagrid Console: create the agent's identity
 
 1. Sign in to the Diagrid Console. A project called **`default`** is ready, with the state, pub/sub
@@ -65,13 +69,14 @@ flowchart LR
 
 ## 2. Nasiko console: deploy the agent
 
-1. **Make a zip of the repo** with `git archive`, so your `.env`, virtualenv and `.git` stay out of it:
-   ```bash
-   git archive --format=zip -o graph-sre-agent.zip HEAD
-   ```
-2. **Upload it.** In the Nasiko console choose **Deploy** and upload the zip *(menu names
-   unconfirmed on hosted Nasiko)*. Leave **Advanced → Persistent storage** **off**. The free plan refuses it, and the agent doesn't
-   need it. The first build takes several minutes, because CrewAI's dependencies are large.
+1. **Fork this repo** on GitHub (your changes then deploy from your fork).
+2. **Deploy from GitHub.** In the Nasiko console choose **Deploy → From GitHub**, click **Connect
+   GitHub**, pick your fork and branch (`main`), and name the agent **`graph-sre-agent`**. Nasiko
+   clones and builds it. Only committed files are used, so your `.env` never leaves your machine.
+   Leave **Persistent storage** **off**: the free plan refuses it, and the agent doesn't need it.
+   The first build takes several minutes, because CrewAI's dependencies are large.
+   *(No GitHub? Make a zip with `git archive --format=zip -o graph-sre-agent.zip HEAD` and upload
+   that on the Deploy page instead. Never zip the folder yourself: that would include `.env`.)*
 3. **Add the Diagrid values.** Open the agent (**Fleet → Agents → graph-sre-agent**) and scroll to
    **Secrets**. Add the four `DAPR_*` values from step 1 (Name / Value → **Add or replace**). The agent
    reads secrets as environment variables **when it starts**, so restart it after adding them
@@ -178,7 +183,9 @@ To change the agent you'll want it running locally. You need **Python 3.12** and
 
 ```bash
 uv sync                      # install
-cp .env.example .env         # add OPENAI_API_KEY and the four DAPR_* values from step 1
+cp .env.example .env         # add OPENAI_API_KEY
+diagrid agent create graph-sre-agent-dev --project default --wait   # a separate identity for local runs
+uv run diagrid-env graph-sre-agent-dev                              # its four DAPR_* values into .env
 uv run ask "Who is on call for the team that owns checkout-api?"    # one durable question
 ```
 
@@ -273,8 +280,9 @@ curl -fsSL https://registry.nasiko.com/r/nasiko/install | bash
 nasiko auth login
 
 git archive --format=zip -o graph-sre-agent.zip HEAD
-nasiko upload graph-sre-agent.zip                      # version comes from AgentCard.json
-nasiko secrets set --agent graph-sre-agent DAPR_API_TOKEN '<token>'   # and the other three DAPR_*
+nasiko upload -n graph-sre-agent graph-sre-agent.zip   # version comes from AgentCard.json
+nasiko agents ls                                       # the agent's ID: prefer it to the name below
+uv run nasiko-secrets <agent-id> graph-sre-agent       # the four DAPR_* values from Diagrid (add --crash-demo)
 nasiko llm-config create --name my-openai --provider openai --model gpt-6.1-terra \
   --api-key-secret OPENAI_API_KEY --secret-value "$OPENAI_API_KEY"
 nasiko llm-config attach graph-sre-agent my-openai     # creating isn't enough: attach it
@@ -293,11 +301,12 @@ same Diagrid workflows.
 ### Diagrid CLI
 
 ```bash
-# install: see https://docs.diagrid.io/catalyst/references/cli-reference/intro
+curl -o- https://downloads.diagrid.io/cli/install.sh | bash
 diagrid login
 diagrid agent create graph-sre-agent --project default --wait # create the agent identity
 diagrid project list                                    # HTTP and GRPC URLs for each project
 diagrid agent get graph-sre-agent --project default -o json   # token: .status.appIds[0].status.apiToken (secret!)
+uv run diagrid-env graph-sre-agent-dev                  # all four DAPR_* values into .env, without printing them
 ```
 
 ### Troubleshooting
