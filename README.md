@@ -69,13 +69,14 @@ flowchart LR
 
 ## 2. Nasiko console: deploy the agent
 
-1. **Make a zip of the repo** with `git archive`, so your `.env`, virtualenv and `.git` stay out of it:
-   ```bash
-   git archive --format=zip -o graph-sre-agent.zip HEAD
-   ```
-2. **Upload it.** In the Nasiko console choose **Deploy** and upload the zip *(menu names
-   unconfirmed on hosted Nasiko)*. Leave **Advanced → Persistent storage** **off**. The free plan refuses it, and the agent doesn't
-   need it. The first build takes several minutes, because CrewAI's dependencies are large.
+1. **Fork this repo** on GitHub (your changes then deploy from your fork).
+2. **Deploy from GitHub.** In the Nasiko console choose **Deploy → From GitHub**, click **Connect
+   GitHub**, pick your fork and branch (`main`), and name the agent **`graph-sre-agent`**. Nasiko
+   clones and builds it. Only committed files are used, so your `.env` never leaves your machine.
+   Leave **Persistent storage** **off**: the free plan refuses it, and the agent doesn't need it.
+   The first build takes several minutes, because CrewAI's dependencies are large.
+   *(No GitHub? Make a zip with `git archive --format=zip -o graph-sre-agent.zip HEAD` and upload
+   that on the Deploy page instead. Never zip the folder yourself: that would include `.env`.)*
 3. **Add the Diagrid values.** Open the agent (**Fleet → Agents → graph-sre-agent**) and scroll to
    **Secrets**. Add the four `DAPR_*` values from step 1 (Name / Value → **Add or replace**). The agent
    reads secrets as environment variables **when it starts**, so restart it after adding them

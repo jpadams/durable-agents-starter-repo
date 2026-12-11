@@ -18,8 +18,8 @@ serves it over A2A and routes its LLM calls.
   confirm.
 - **Ask before anything that creates or changes cloud resources:** creating a Diagrid agent,
   uploading, starting/stopping, setting secrets, creating LLM configs.
-- **Never `nasiko upload .` (a directory).** It zips everything, including `.env`. Always upload a
-  zip made with `git archive` (tracked files only).
+- **Never `nasiko upload .` (a directory).** It zips everything, including `.env`. Upload a zip made
+  with `git archive` (tracked files only), or have the user deploy their GitHub fork from the console.
 - **Never pass `--writable`** on the free plan. Nasiko refuses it and the agent stays marked writable.
 - **One Diagrid agent (app id) per running copy.** A local run and the deployed agent with the same
   `DAPR_APP_ID` steal each other's work. Use `graph-sre-agent` for Nasiko and
@@ -64,7 +64,10 @@ Do these in order, and confirm each step with the user.
    `nasiko connect https://free.app.nasiko.com` (it registers it and signs in).
 2. **Diagrid agent.** With their OK: `diagrid agent create graph-sre-agent --project default --wait`
    (skip if `diagrid agent list --project default` already shows it).
-3. **Package the code.** Commit the user's changes first (`git archive` only includes commits), and
+3. **Package the code.** *Alternative without a zip:* if the user's code is pushed to their GitHub
+   fork, they can deploy it themselves in the console (Deploy → From GitHub → Connect GitHub → pick
+   the fork and branch, name it `graph-sre-agent`); then continue at step 5 with the id from
+   `nasiko agents ls`. Otherwise, from here: commit the user's changes first (`git archive` only includes commits), and
    bump `"version"` in `AgentCard.json` for every deploy. Then:
    ```bash
    git archive --format=zip -o graph-sre-agent.zip HEAD
