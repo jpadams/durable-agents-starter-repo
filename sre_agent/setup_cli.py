@@ -3,6 +3,7 @@
     uv run diagrid-env [DIAGRID_AGENT]               # DAPR_* values into .env (local runs)
     uv run nasiko-secrets NASIKO_AGENT [DIAGRID_AGENT] [--crash-demo]
                                                      # DAPR_* values into the Nasiko agent's secrets
+                                                     # (NASIKO_AGENT: its name or id, see `nasiko ps`)
 
 Both read the four values from the Diagrid CLI (`diagrid login` first):
 DAPR_APP_ID is the Diagrid agent's name, DAPR_HTTP_ENDPOINT / DAPR_GRPC_ENDPOINT
@@ -63,6 +64,28 @@ def diagrid_values(agent: str, project: str) -> dict[str, str]:
     return {"DAPR_APP_ID": agent, "DAPR_HTTP_ENDPOINT": http, "DAPR_GRPC_ENDPOINT": grpc, "DAPR_API_TOKEN": token}
 
 
+_PS_ROW = re.compile(r"^\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s+(\S+)", re.M)
+
+
+def nasiko_agents(ps_output: str) -> list[tuple[str, str]]:
+    """(id, name) rows from `nasiko ps`."""
+    return _PS_ROW.findall(ps_output)
+
+
+def resolve_nasiko_agent(ref: str) -> tuple[str, str]:
+    """Nasiko's CLI wants the NAME for `secrets` but the ID for `stop`/`start` (by name they can
+    answer 403 "you don't have permission"). Accept either and return (id, name)."""
+    p = subprocess.run(["nasiko", "ps"], capture_output=True, text=True)
+    if p.returncode != 0:
+        _fail("`nasiko ps` failed. Is the CLI signed in (`nasiko auth login`)?")
+    rows = nasiko_agents(p.stdout)
+    hits = [r for r in rows if ref in r]
+    if len(hits) != 1:
+        names = ", ".join(n for _, n in rows) or "none"
+        _fail(f"no single Nasiko agent matches {ref!r} (yours: {names}). Upload it first, or check `nasiko ps`.")
+    return hits[0]
+
+
 def _args(argv: list[str]) -> tuple[list[str], dict[str, str], set[str]]:
     pos, opts, flags = [], {}, set()
     it = iter(argv)
@@ -107,17 +130,17 @@ def secrets_main() -> None:
     pos, opts, flags = _args(sys.argv[1:])
     if not pos:
         _fail("usage: uv run nasiko-secrets NASIKO_AGENT [DIAGRID_AGENT] [--crash-demo]  "
-              "(NASIKO_AGENT: the id from `nasiko agents ls`)")
-    target, agent = pos[0], (pos[1] if len(pos) > 1 else DEFAULT_AGENT)
+              "(NASIKO_AGENT: its name or id, see `nasiko ps`)")
+    agent = pos[1] if len(pos) > 1 else DEFAULT_AGENT
+    if not shutil.which("nasiko"):
+        _fail("`nasiko` is not installed or not on PATH. See AGENTS.md (Install the CLIs).")
+    agent_id, name = resolve_nasiko_agent(pos[0])
     values = diagrid_values(agent, opts.get("project") or "default")
     if "--crash-demo" in flags:
         values["CRASH_DEMO"] = "1"
-    if not shutil.which("nasiko"):
-        _fail("`nasiko` is not installed or not on PATH. See AGENTS.md (Install the CLIs).")
     for k, v in values.items():
-        p = subprocess.run(["nasiko", "secrets", "set", "--agent", target, k, v], capture_output=True, text=True)
+        p = subprocess.run(["nasiko", "secrets", "set", "--agent", name, k, v], capture_output=True, text=True)
         if p.returncode != 0:
-            _fail(f"`nasiko secrets set --agent {target} {k} …` failed (exit {p.returncode}). "
-                  "Is the CLI signed in (`nasiko auth login`) and is the agent id right (`nasiko agents ls`)?")
-        print(f"set {k} on {target}")
-    print(f"Done. Restart the agent so it reads them: nasiko stop {target} && nasiko start {target}")
+            _fail(f"`nasiko secrets set --agent {name} {k} …` failed (exit {p.returncode}): {p.stderr.strip()[:200]}")
+        print(f"set {k} on {name}")
+    print(f"Done. Restart the agent so it reads them: nasiko stop {agent_id} && nasiko start {agent_id}")

@@ -281,12 +281,12 @@ nasiko auth login
 
 git archive --format=zip -o graph-sre-agent.zip HEAD
 nasiko upload -n graph-sre-agent graph-sre-agent.zip   # version comes from AgentCard.json
-nasiko agents ls                                       # the agent's ID: prefer it to the name below
-uv run nasiko-secrets <agent-id> graph-sre-agent       # the four DAPR_* values from Diagrid (add --crash-demo)
+nasiko ps                                              # the agent's ID (stop/start want it) and name
+uv run nasiko-secrets graph-sre-agent graph-sre-agent  # the four DAPR_* values from Diagrid (add --crash-demo)
 nasiko llm-config create --name my-openai --provider openai --model gpt-6.1-terra \
   --api-key-secret OPENAI_API_KEY --secret-value "$OPENAI_API_KEY"
 nasiko llm-config attach graph-sre-agent my-openai     # creating isn't enough: attach it
-nasiko start graph-sre-agent
+nasiko stop <agent-id> && nasiko start <agent-id>          # restart so the secrets apply
 nasiko chat --agent graph-sre-agent --new "Who should I page about stuck orders?"
 nasiko chat http://localhost:8000 "..."                # also talks to a local `uv run serve`
 nasiko deployments ls                                  # the real container state (`nasiko ps` lags)
@@ -321,7 +321,7 @@ uv run diagrid-env graph-sre-agent-dev                  # all four DAPR_* values
 | A question hangs, or runs in the wrong place | Another process with the same `DAPR_APP_ID` (an old deploy, a local run) took the workflow. Stop it |
 | Every graph tool returns *internal error* | The graph file isn't readable. The Dockerfile runs `chmod -R a+rX /app`; keep it |
 | Crash loop with empty logs | Usually something writing to disk at startup. Nasiko containers have a read-only root and no `/tmp`; only `/dev/shm` (memory, lost on restart) is writable. See BUILD_NOTES item 8 |
-| CLI `stop`/`start` says *you don't have permission* | The agent was deleted and recreated under the same name. Use its id from `nasiko agents ls` (`nasiko stop <id>`), or the console's buttons |
+| CLI `stop`/`start` says *you don't have permission* | Use the agent's id from `nasiko ps` (`nasiko stop <id>`), or the console's buttons. (`nasiko secrets` is the opposite: it wants the name) |
 | A fix doesn't seem to take after a redeploy | The previous container may still be answering. Wait a minute and compare `Started server process` in the logs with your chat time |
 
 [BUILD_NOTES.md](BUILD_NOTES.md) records everything we ran into while building this, and why the

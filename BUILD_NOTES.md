@@ -349,7 +349,8 @@ the same turn, a fresh agent (or asking Nasiko to re-register it) is worth tryin
 **Gotcha: CLI by name after an agent is recreated.** With the old `graph-sre-agent` gone and a new one
 of the same name, `nasiko stop graph-sre-agent` / `start` returned **403 "you don't have permission
 to do this"** (`/api/containers/graph-sre-agent/stop`). By id (`nasiko stop <agent-id>`, from
-`nasiko agents ls`) it worked. Secrets added after a start only apply after a restart, so this is
+`nasiko agents ls`) it worked. The opposite holds for secrets (2026-12-11): `nasiko secrets set --agent <id>` says
+"agent not found", by name it works. `uv run nasiko-secrets` accepts either and handles both. Secrets added after a start only apply after a restart, so this is
 easy to mistake for missing secrets.
 
 **Request logging.** Every JSON-RPC request is logged with its method and ids, never content:

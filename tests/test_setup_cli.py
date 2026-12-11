@@ -1,6 +1,6 @@
 """write_env: replace existing or commented-out keys, append missing ones, keep the rest."""
 
-from sre_agent.setup_cli import write_env
+from sre_agent.setup_cli import nasiko_agents, write_env
 
 
 def test_write_env_replaces_and_appends(tmp_path):
@@ -13,4 +13,18 @@ def test_write_env_replaces_and_appends(tmp_path):
         "DAPR_API_TOKEN=t",
         "# other comment",
         "DAPR_HTTP_ENDPOINT=h",
+    ]
+
+
+PS = """Created by you (2):
+ AGENT ID                               NAME                  STATUS    VERSION   URL
+ 7c66db87-8d33-47d2-bcb5-790af0c4e82d   graph-sre-agent       running   0.4.3     https://free.app.nasiko.com/api/agents/7c66db87-8d33-47d2-bcb5-790af0c4e82d/
+ 69d07313-63ce-4c06-b507-220d578ba2d1   brief-graph-diagrid   parked    1.1.3     https://free.app.nasiko.com/api/agents/69d07313-63ce-4c06-b507-220d578ba2d1/
+"""
+
+
+def test_nasiko_agents_parses_ps():
+    assert nasiko_agents(PS) == [
+        ("7c66db87-8d33-47d2-bcb5-790af0c4e82d", "graph-sre-agent"),
+        ("69d07313-63ce-4c06-b507-220d578ba2d1", "brief-graph-diagrid"),
     ]
